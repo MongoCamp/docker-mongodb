@@ -46,6 +46,18 @@ Alternatively you can build the image yourself.
 docker build . --tag 'mongocamp/mongodb:dev';
 ```
 
+## Tags
+
+| Tag                      | Content                                                      |
+|:-------------------------|:-------------------------------------------------------------|
+| `8.3.18` (full version)  | exactly this MongoDB version                                 |
+| `8.3` (major and minor)  | latest patch release of this version, recommended            |
+| `latest`                 | newest MongoDB version, can switch to a new major version    |
+
+> **Tags with only a major version (`5`, `6`, `7`, `8`, `9`) are deprecated.** They are no longer updated and will be deleted from Docker Hub on **March 31, 2027**. Please switch to a tag with major and minor version, e.g. `8.0` instead of `8`.
+>
+> Several versions of a major release are maintained side by side, so a tag like `8` could jump from 8.0 to 8.3 with a simple `docker pull`. MongoDB does not support skipping versions on an update of existing data.
+
 ## Quickstart
 
 Start MongoDB using:
