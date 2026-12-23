@@ -1,51 +1,45 @@
 #!/bin/bash
+# This file is identical on all maintained branches (main, 8.3, 8.2, 8.0, 7.0, 6.0).
 set -euo pipefail
 
-echo "[entrypoint.sh] Starting entrypoint.sh"
-echo "[entrypoint.sh] Running as $(whoami) with UID $(id -u) and GID $(id -g)"
-
-function setup_signals {
-  echo "[entrypoint.sh] Setup shutdown signals"
-  cid="$1"; shift
-  handler="$1"; shift
-  for sig; do
-    # shellcheck disable=SC2064
-    trap "$handler '$cid' '$sig'" "$sig"
-  done
+log() {
+  echo "[entrypoint.sh] $*"
 }
 
-function handle_signal {
-  case "$2" in
-    SIGINT)
-      stop_mongod
-      ;;
-    SIGTERM)
-      stop_mongod
-      ;;
-    SIGHUP)
-      stop_mongod
-      ;;
+fail() {
+  log "ERROR: $*"
+  exit 1
+}
+
+# An empty value means the same as NONE
+is_set() {
+  [[ -n "${1:-}" && "${1}" != 'NONE' ]]
+}
+
+is_true() {
+  case "${1,,}" in
+    true | 1 | yes | on) return 0 ;;
+    *) return 1 ;;
   esac
 }
 
-setup_signals "$1" "handle_signal" SIGINT SIGTERM SIGHUP
+log "Starting entrypoint.sh"
+log "Running with UID $(id -u) and GID $(id -g)"
 
-create_data_dir() {
-  echo "[entrypoint.sh] Create Mongo Data Dir <${MONGO_DATA_DIR}>"
-  mkdir -p "${MONGO_DATA_DIR}"
-}
+if [[ $# -gt 0 && "$*" != 'mongod' && "$*" != '/usr/bin/mongod' ]]; then
+  log "WARNING: container arguments are ignored, use MONGO_EXTRA_ARGS instead"
+fi
 
-setup_mongosh_home() {
-  # Setup mongosh home to avoid permission issues when running as non-root user
-  echo "[entrypoint.sh] Setup mongosh home"
-  local mongosh_runtime_home="/tmp/mongosh-home"
+# Exported because the mongosh scripts read them from the environment. Values
+# never become part of a script or a command line, so every character is
+# allowed and nothing shows up in the process list.
+export MONGO_ROOT_USERNAME="${MONGO_ROOT_USERNAME:-root}"
+export MONGO_ROOT_PWD="${MONGO_ROOT_PWD:-NONE}"
+export MONGO_PORT
 
-  rm -rf "${mongosh_runtime_home}"
-  mkdir -p "${mongosh_runtime_home}/.config"
-
-  export HOME="${mongosh_runtime_home}"
-  export XDG_CONFIG_HOME="${mongosh_runtime_home}/.config"
-}
+readonly MONGO_BOOTSTRAP_PORT="${MONGO_BOOTSTRAP_PORT:-$((MONGO_PORT + 1))}"
+readonly BOOTSTRAP_LOG=/tmp/mongod-bootstrap.log
+readonly REPLICA_KEY_FILE="${MONGO_DATA_DIR}/replica.key"
 
 mongod_pid() {
   # pgrep exits 1 when nothing matches, which would abort the whole script via
@@ -55,196 +49,320 @@ mongod_pid() {
   pgrep -x mongod 2>/dev/null | head -n 1 || true
 }
 
+stop_mongod() {
+  local pid
+  pid=$(mongod_pid)
+  if [[ -z "${pid}" ]]; then
+    log "No mongod process found"
+    return 0
+  fi
+
+  # SIGTERM is a clean shutdown (including step down of a primary) and needs
+  # neither a login nor the port
+  log "Stop MongoDb"
+  kill -TERM "${pid}" 2>/dev/null || true
+  while kill -0 "${pid}" 2>/dev/null; do
+    sleep 0.2
+  done
+  log "MongoDB stopped"
+}
+
+handle_signal() {
+  trap '' INT TERM HUP
+  log "Received shutdown signal"
+  stop_mongod
+  exit 0
+}
+
+trap handle_signal INT TERM HUP
+
 wait_for_mongod_shutdown() {
   local pid
-  local waited=0
-
-  # mongod --fork returns once the server accepts connections, but the forked
-  # process can need a moment before it shows up in the process table
   pid=$(mongod_pid)
-  while [[ -z "${pid}" && ${waited} -lt 10 ]]; do
-    sleep 1
-    waited=$((waited + 1))
-    pid=$(mongod_pid)
+  [[ -n "${pid}" ]] || fail "mongod is not running after startup"
+
+  log "MongoDb running with PID ${pid}"
+  while kill -0 "${pid}" 2>/dev/null; do
+    # bash runs a trap only after a foreground command has finished, but
+    # `wait` is interrupted immediately
+    sleep 1 &
+    wait $! || true
   done
 
-  if [[ -z "${pid}" ]]; then
-    echo "[entrypoint.sh] ERROR: mongod is not running after startup"
-    exit 1
+  # mongod empties its lock file on a clean shutdown only
+  if [[ -s "${MONGO_DATA_DIR}/mongod.lock" ]]; then
+    fail "mongod process ${pid} died unexpectedly"
   fi
-
-  echo "[entrypoint.sh] MongoDb running with PID ${pid}"
-  while ps -p "${pid}" &>/dev/null; do
-    sleep 10
-  done
-  echo "[entrypoint.sh] mongod process ${pid} has exited"
+  log "mongod process ${pid} has exited"
 }
 
-stop_mongod() {
-  local port="${1:-${MONGO_PORT}}"
-  local auth_args=()
+setup_mongosh_home() {
+  # Setup mongosh home to avoid permission issues when running as non-root user
+  log "Setup mongosh home"
+  local mongosh_runtime_home="/tmp/mongosh-home"
 
-  echo "[entrypoint.sh] Stop MongoDb"
-  PID=$(mongod_pid)
-  if [ -z "$PID" ]; then
-    echo "[entrypoint.sh] No mongod process found"
-    return
+  rm -rf "${mongosh_runtime_home}"
+  mkdir -p "${mongosh_runtime_home}/.config"
+
+  export HOME="${mongosh_runtime_home}"
+  export XDG_CONFIG_HOME="${mongosh_runtime_home}/.config"
+}
+
+check_data_dir() {
+  local file hint
+  hint="the container runs with UID $(id -u) and GID $(id -g). Data of an image that ran as root has to be handed over once, see 'Persistence' in the README"
+
+  log "Create Mongo Data Dir <${MONGO_DATA_DIR}>"
+  mkdir -p "${MONGO_DATA_DIR}" || fail "can not create ${MONGO_DATA_DIR}: ${hint}"
+  [[ -w "${MONGO_DATA_DIR}" && -x "${MONGO_DATA_DIR}" ]] || fail "no write permission for ${MONGO_DATA_DIR}: ${hint}"
+
+  for file in "${MONGO_DATA_DIR}"/{mongod.lock,storage.bson,WiredTiger,WiredTiger.wt,WiredTiger.turtle,journal}; do
+    if [[ -e "${file}" && ! (-r "${file}" && -w "${file}") ]]; then
+      fail "no read and write permission for ${file}: ${hint}"
+    fi
+  done
+}
+
+run_mongosh() {
+  local port="$1"
+  local script="$2"
+  mongosh --quiet --norc --port "${port}" admin --eval "${script}"
+}
+
+start_bootstrap_mongod() {
+  # Private instance: localhost only, own port, no authentication
+  local args=(--port "${MONGO_BOOTSTRAP_PORT}" --bind_ip 127.0.0.1 --dbpath "${MONGO_DATA_DIR}")
+  local arg
+
+  # mongod refuses to start when these differ from the existing data files
+  for arg in "${mongo_extra_args[@]}"; do
+    case "${arg}" in
+      --directoryperdb | --wiredTigerDirectoryForIndexes) args+=("${arg}") ;;
+    esac
+  done
+
+  rm -f "${BOOTSTRAP_LOG}"
+  if ! mongod "${args[@]}" --fork --logpath "${BOOTSTRAP_LOG}" 2>&1; then
+    tail -n 50 "${BOOTSTRAP_LOG}" || true
+    fail "MongoDb for upgrade Information did not start"
+  fi
+}
+
+set_feature_compatibility_version() {
+  local version confirm=", confirm: true"
+  version=$(cat /mongoshort.txt)
+
+  # confirm is mandatory since 7.0 and rejected as unknown field before
+  if [[ ${version%%.*} -lt 7 ]]; then
+    confirm=""
   fi
 
-  if [[ ${MONGO_ROOT_PWD} != 'NONE' && ${MONGO_ROOT_PWD} != '' ]]; then
-    auth_args+=(--username "${MONGO_ROOT_USERNAME}" --password "${MONGO_ROOT_PWD}")
-  fi
+  log "Set Feature Compatibility Version to <${version}>"
+  run_mongosh "${MONGO_BOOTSTRAP_PORT}" "db.adminCommand( { setFeatureCompatibilityVersion: '${version}'${confirm} } );"
+  run_mongosh "${MONGO_BOOTSTRAP_PORT}" "db.adminCommand( { getParameter: 1, featureCompatibilityVersion: 1 } );"
+}
 
-  if grep -qa -- "--replSet" "/proc/$PID/cmdline"; then
-    echo "[entrypoint.sh] Stop MongoDb with replSet"
-    mongosh --quiet --norc admin "${auth_args[@]}" --port "${port}" --eval 'db.adminCommand( { replSetStepDown: 120, secondaryCatchUpPeriodSecs: 0, force: true } );' || true
+# The password of the environment always wins. An existing user is updated and
+# not recreated: it keeps its id and additional roles, and nothing is written
+# when the password is already the right one. That matters for replica sets,
+# because this instance writes past the oplog.
+apply_root_user() {
+  log "Apply root user and password from environment"
+  # shellcheck disable=SC2016
+  run_mongosh "${MONGO_BOOTSTRAP_PORT}" '
+    const name = process.env.MONGO_ROOT_USERNAME;
+    const pwd = process.env.MONGO_ROOT_PWD;
+    const user = db.getUser(name);
+    if (!user) {
+      db.createUser({ user: name, pwd: pwd, roles: ["root"] });
+      print("[entrypoint.sh] root user created");
+    } else {
+      if (!user.roles.some((r) => r.role === "root" && r.db === "admin")) {
+        db.grantRolesToUser(name, ["root"]);
+      }
+      let valid = false;
+      try { valid = db.auth(name, pwd).ok === 1; } catch (e) { valid = false; }
+      if (!valid) {
+        db.updateUser(name, { pwd: pwd });
+        print("[entrypoint.sh] root password updated");
+      }
+    }
+  '
+}
+
+prepare_replica_key() {
+  if [[ ${MONGO_REPLICA_KEY:-RANDOM} != 'RANDOM' && ${MONGO_REPLICA_KEY:-} != '' ]]; then
+    log "use given replica key"
+    # the key of a previous start is read-only (400), so a non-root user can
+    # only replace the file, not overwrite it
+    rm -f "${REPLICA_KEY_FILE}"
+    echo "${MONGO_REPLICA_KEY}" >"${REPLICA_KEY_FILE}"
+  elif [[ -s "${REPLICA_KEY_FILE}" ]]; then
+    log "use existing replica key"
   else
-    echo "[entrypoint.sh] Stop MongoDb"
+    log "generate random replica key"
+    rm -f "${REPLICA_KEY_FILE}"
+    openssl rand -base64 741 >"${REPLICA_KEY_FILE}"
   fi
-
-  mongosh --quiet --norc admin "${auth_args[@]}" --port "${port}" --eval 'db.shutdownServer();' || true
-  while ps -p "${PID}" &>/dev/null; do
-      sleep 1
-  done
-  echo "[entrypoint.sh] MongoDB stopped"
+  chmod 400 "${REPLICA_KEY_FILE}" || fail "no permission for ${REPLICA_KEY_FILE}"
 }
 
-create_data_dir
-setup_mongosh_home
-
-readonly MONGO_BOOTSTRAP_PORT=$((MONGO_PORT + 1))
+# Runs against the final instance, so authentication is already active
+init_replica_set() {
+  log "Check and initiate ReplicaSet"
+  # shellcheck disable=SC2016
+  run_mongosh "${MONGO_PORT}" '
+    const info = (m) => print("[entrypoint.sh] " + m);
+    const pwd = process.env.MONGO_ROOT_PWD;
+    if (pwd !== "" && pwd !== "NONE") {
+      db.auth(process.env.MONGO_ROOT_USERNAME, pwd);
+    }
+    const self = os.hostname() + ":" + process.env.MONGO_PORT;
+    let initiated = false;
+    let done = false;
+    for (let i = 0; i < 60 && !done; i++) {
+      let status;
+      try { status = db.adminCommand({ replSetGetStatus: 1 }); } catch (e) { status = { ok: 0, code: e.code }; }
+      if (status.ok === 1) {
+        // a new single member becomes primary right away, others may take their time
+        done = !initiated || db.hello().isWritablePrimary;
+      } else if (status.code === 94 && !initiated) {
+        try {
+          rs.initiate();
+          initiated = true;
+          info("ReplicaSet initiated");
+        } catch (e) {
+          if (e.code !== 23) { throw e; } // AlreadyInitialized: config is still loading
+        }
+      } else if (status.code === 93) {
+        const config = db.adminCommand({ replSetGetConfig: 1 }).config;
+        const host = config.members[0].host;
+        // rs.initiate() stores the container id as host, which changes with every new container
+        if (config.members.length === 1 && /^[0-9a-f]{12}:\d+$/.test(host) && !initiated) {
+          config.members[0].host = self;
+          config.version++;
+          rs.reconfig(config, { force: true });
+          initiated = true;
+          info("ReplicaSet member renamed from " + host + " to " + self);
+        } else if (!initiated) {
+          info("WARNING: " + self + " is not a member of the ReplicaSet (" + config.members.map((m) => m.host).join(", ") + "). Use a fixed hostname for this container or run rs.reconfig()");
+          done = true;
+        }
+      }
+      if (!done) { sleep(500); }
+    }
+    if (!done) { throw new Error("ReplicaSet is not ready"); }
+  '
+}
 
 declare -a mongo_extra_args=()
 
 if [[ -n "${MONGO_EXTRA_ARGS:-}" ]]; then
-  read -r -a initial_extra_args <<< "${MONGO_EXTRA_ARGS}"
-  mongo_extra_args+=("${initial_extra_args[@]}")
+  read -r -a mongo_extra_args <<<"${MONGO_EXTRA_ARGS}"
 fi
 
-print_mongod_args() {
-  printf '[entrypoint.sh] Arguments on mongod startup'
-  printf ' %q' "${mongo_extra_args[@]}"
-  printf '\n'
-}
+check_data_dir
+setup_mongosh_home
 
-if [[ ${MONGO_WIREDTIGER_CACHE_SIZE_GB} != 'NONE' ]]; then
-   echo "[entrypoint.sh] Added wiredTigerMaxMemory to ${MONGO_WIREDTIGER_CACHE_SIZE_GB}"
-   mongo_extra_args+=(--wiredTigerCacheSizeGB "${MONGO_WIREDTIGER_CACHE_SIZE_GB}")
+if is_set "${MONGO_WIREDTIGER_CACHE_SIZE_GB:-}"; then
+  log "Set wiredTigerCacheSizeGB to <${MONGO_WIREDTIGER_CACHE_SIZE_GB}>"
+  mongo_extra_args+=(--wiredTigerCacheSizeGB "${MONGO_WIREDTIGER_CACHE_SIZE_GB}")
 fi
 
-echo "[entrypoint.sh] Set StorageEngine to <${MONGO_STORAGEENGINE}>"
-mongo_extra_args+=(--storageEngine "${MONGO_STORAGEENGINE}")
+if is_set "${MONGO_STORAGEENGINE:-}"; then
+  log "Set StorageEngine to <${MONGO_STORAGEENGINE}>"
+  mongo_extra_args+=(--storageEngine "${MONGO_STORAGEENGINE}")
+fi
 
-echo "[entrypoint.sh] Set IpBinding to <${MONGO_BINDING}>"
-read -r -a binding_args <<< "${MONGO_BINDING}"
-mongo_extra_args+=("${binding_args[@]}")
+if is_set "${MONGO_BINDING:-}"; then
+  log "Set IpBinding to <${MONGO_BINDING}>"
+  read -r -a binding_args <<<"${MONGO_BINDING}"
+  mongo_extra_args+=("${binding_args[@]}")
+fi
 
-if [[ ${MONGO_MAX_CONNECTIONS} != 'NONE' ]]; then
-  echo "[entrypoint.sh] Set Max Connections to <${MONGO_MAX_CONNECTIONS}>"
+if is_set "${MONGO_MAX_CONNECTIONS:-}"; then
+  log "Set Max Connections to <${MONGO_MAX_CONNECTIONS}>"
   mongo_extra_args+=(--maxConns "${MONGO_MAX_CONNECTIONS}")
 fi
 
-echo "[entrypoint.sh] Upgrade MongoDb stored files if needed"
+log "Upgrade MongoDb stored files if needed"
 mongod --port "${MONGO_BOOTSTRAP_PORT}" --upgrade --dbpath "${MONGO_DATA_DIR}" "${mongo_extra_args[@]}"
 
-echo "[entrypoint.sh] Starting MongoDb for upgrade Information"
-mongod --port "${MONGO_BOOTSTRAP_PORT}" --fork --syslog --dbpath "${MONGO_DATA_DIR}" 2>&1
+log "Starting MongoDb for upgrade Information"
+start_bootstrap_mongod
 
-if [[ ${MONGO_REPLICA_SET_NAME} != 'NONE' && ${MONGO_REPLICA_SET_NAME} != '' ]]; then
-  echo "[entrypoint.sh] Skip Feature Compatibility Version set as Replica Set is used."
-  echo "[entrypoint.sh] INFO: Please set FCV manually on the Primary node after all members are upgraded."
+if is_set "${MONGO_REPLICA_SET_NAME:-}"; then
+  log "Skip Feature Compatibility Version set as Replica Set is used."
+  log "INFO: Please set FCV manually on the Primary node after all members are upgraded."
 else
-  MONGODB_SHORT=$(cat mongoshort.txt)
-  echo "[entrypoint.sh] Set Feature Compatibility Version to <${MONGODB_SHORT}>"
-  # confirm is mandatory since 7.0 and rejected as unknown field before
-  fcv_confirm=", confirm: true"
-  if [[ ${MONGODB_SHORT%%.*} -lt 7 ]]; then
-    fcv_confirm=""
-  fi
-  mongosh --quiet --norc admin --port "${MONGO_BOOTSTRAP_PORT}" --eval "db.adminCommand( { setFeatureCompatibilityVersion: '${MONGODB_SHORT}'${fcv_confirm} } );"
-  mongosh --quiet --norc admin --port "${MONGO_BOOTSTRAP_PORT}" --eval "db.adminCommand( { getParameter: 1, featureCompatibilityVersion: 1 } );"
+  set_feature_compatibility_version
 fi
 
-if [[ ${MONGO_ROOT_PWD} != 'NONE' && ${MONGO_ROOT_PWD} != '' ]]; then
-  echo "[entrypoint.sh] Admin User to Database"
-  mongosh --quiet --norc admin --port "${MONGO_BOOTSTRAP_PORT}"  --eval "db.dropUser('${MONGO_ROOT_USERNAME}');" || true
-  mongosh --quiet --norc admin --port "${MONGO_BOOTSTRAP_PORT}"  --eval "db.createUser({'user': '${MONGO_ROOT_USERNAME}','pwd': '${MONGO_ROOT_PWD}','roles': [ 'root' ]});"
+if is_set "${MONGO_ROOT_PWD}"; then
+  apply_root_user
 fi
 
-if [[ ${MONGO_REPLICA_SET_NAME} == 'Standalone0' ]]; then
-  echo "[entrypoint.sh] remove replicaSet definition for 'Standalone0' replicaSet"
-  mongosh --quiet --norc local --port "${MONGO_BOOTSTRAP_PORT}"  --eval "db.dropDatabase();"
+if [[ ${MONGO_REPLICA_SET_NAME:-} == 'Standalone0' ]]; then
+  log "remove replicaSet definition for 'Standalone0' replicaSet"
+  run_mongosh "${MONGO_BOOTSTRAP_PORT}" "db.getSiblingDB('local').dropDatabase();"
 fi
 
-echo "[entrypoint.sh] Stop MongoDb for insert USER or Update Feature Version ..."
-stop_mongod "${MONGO_BOOTSTRAP_PORT}"
+stop_mongod
 
-if [[ ${MONGO_REPLICA_SET_NAME} != 'NONE' && ${MONGO_REPLICA_SET_NAME} != '' ]]; then
-  echo "[entrypoint.sh] use ReplicaSet definition"
+if is_set "${MONGO_REPLICA_SET_NAME:-}"; then
+  log "use ReplicaSet definition"
   mongo_extra_args+=(--replSet "${MONGO_REPLICA_SET_NAME}")
 
-  if ${MONGO_REPLICA_SKIP_INIT:-false}; then
-    echo "[entrypoint.sh] Skip ReplicaSet initialization as requested"
-  else
-    echo "[entrypoint.sh] Starting MongoDb for checking and initiate ReplicaSet"
-    # rs.initiate() bakes this port into the persisted replica set config as
-    # this member's own address, so it has to run on the real MONGO_PORT -
-    # the final instance would otherwise not recognize itself as a member.
-    mongod --port "${MONGO_PORT}" --fork --syslog --dbpath "${MONGO_DATA_DIR}" "${mongo_extra_args[@]}" 2>&1
-
-    if mongosh --quiet --norc admin --port "${MONGO_PORT}" --eval "rs.status().ok" >/dev/null 2>&1; then
-      echo "[entrypoint.sh] ReplicaSet already initialized"
-    else
-      echo "[entrypoint.sh] initiate ReplicaSet"
-      mongosh --quiet --norc admin --port "${MONGO_PORT}" --eval "rs.initiate()"
-    fi
-    echo "[entrypoint.sh] Stop mongodb for initiate ReplicaSet"
-    stop_mongod "${MONGO_PORT}"
+  # The default of 15s is longer than the 10s `docker stop` waits before SIGKILL
+  if [[ "${MONGO_EXTRA_ARGS:-}" != *shutdownTimeoutMillisForSignaledShutdown* ]]; then
+    mongo_extra_args+=(--setParameter shutdownTimeoutMillisForSignaledShutdown=4000)
   fi
 fi
 
-if [[ ${MONGO_ROOT_PWD} != 'NONE' ]]; then
-  if [[ ${MONGO_REPLICA_SET_NAME} != 'NONE' && ${MONGO_REPLICA_SET_NAME} != '' ]]; then
-    # the key of a previous start is read-only (400), so a non-root user can
-    # only replace the file, not overwrite it
-    rm -f "${MONGO_DATA_DIR}/replica.key"
-    if [[ ${MONGO_REPLICA_KEY} != 'RANDOM' && ${MONGO_REPLICA_KEY} != '' ]]; then
-      echo "[entrypoint.sh] use given replica key"
-      echo "${MONGO_REPLICA_KEY}" > "${MONGO_DATA_DIR}/replica.key"
-    else
-      echo "[entrypoint.sh] generate random replica key"
-      openssl rand -base64 741 > "${MONGO_DATA_DIR}/replica.key"
-    fi
-    echo "[entrypoint.sh] chmod replica.key"
-    chmod 400 "${MONGO_DATA_DIR}/replica.key"
-    mongo_extra_args+=(--keyFile "${MONGO_DATA_DIR}/replica.key")
+if is_set "${MONGO_ROOT_PWD}"; then
+  if is_set "${MONGO_REPLICA_SET_NAME:-}"; then
+    prepare_replica_key
+    mongo_extra_args+=(--keyFile "${REPLICA_KEY_FILE}")
   fi
   mongo_extra_args+=(--auth)
 fi
 
-if [[ ${MONGO_LOG} != 'NONE' && ${MONGO_LOG} != '' ]]; then
-   echo "[entrypoint.sh] set logpath"
-   if [[ ${MONGO_LOG} == 'stdout' || ${MONGO_LOG} == 'STDOUT' ]]; then
-     echo "[entrypoint.sh] set logpath to stdout"
-     mongo_extra_args+=(--logpath "/proc/$$/fd/1")
-
-     chown --dereference mongodb "/proc/$$/fd/1" "/proc/$$/fd/2" || :
-   else
-     echo "[entrypoint.sh] set logpath to ${MONGO_LOG}"
-     mongo_extra_args+=(--logpath "${MONGO_LOG}")
-   fi
-   echo "[entrypoint.sh] Starting mongod..."
-   print_mongod_args
-   mongod --port "${MONGO_PORT}" --dbpath "${MONGO_DATA_DIR}" "${mongo_extra_args[@]}" --fork 2>&1
-   if [[ ${MONGO_LOG} != 'stdout' && ${MONGO_LOG} != 'STDOUT' ]]; then
-     echo "[entrypoint.sh] Start following the mongodb log"
-     tail -f "${MONGO_LOG}"
-   else
-     wait_for_mongod_shutdown
-   fi
+mongo_log_file=""
+if [[ ${MONGO_LOG:-NONE} == 'stdout' || ${MONGO_LOG:-NONE} == 'STDOUT' ]]; then
+  log "set logpath to stdout"
+  mongo_extra_args+=(--logpath "/proc/$$/fd/1")
+  chown --dereference mongodb "/proc/$$/fd/1" "/proc/$$/fd/2" || :
+elif is_set "${MONGO_LOG:-}"; then
+  log "set logpath to ${MONGO_LOG}"
+  mongo_log_file="${MONGO_LOG}"
+  mongo_extra_args+=(--logpath "${MONGO_LOG}")
 else
-   echo "[entrypoint.sh] Starting mongod..."
-  print_mongod_args
-  mongod --port "${MONGO_PORT}" --dbpath "${MONGO_DATA_DIR}" "${mongo_extra_args[@]}" --syslog --fork 2>&1
-   wait_for_mongod_shutdown
+  mongo_extra_args+=(--syslog)
 fi
+
+log "Starting mongod..."
+printf '[entrypoint.sh] Arguments on mongod startup'
+printf ' %q' "${mongo_extra_args[@]}"
+printf '\n'
+if ! mongod --port "${MONGO_PORT}" --dbpath "${MONGO_DATA_DIR}" "${mongo_extra_args[@]}" --fork 2>&1; then
+  if [[ -n "${mongo_log_file}" ]]; then
+    tail -n 50 "${mongo_log_file}" || true
+  fi
+  fail "mongod did not start"
+fi
+
+if [[ -n "${mongo_log_file}" ]]; then
+  log "Start following the mongodb log"
+  tail -n +1 -F "${mongo_log_file}" &
+fi
+
+if is_set "${MONGO_REPLICA_SET_NAME:-}"; then
+  if is_true "${MONGO_REPLICA_SKIP_INIT:-false}"; then
+    log "Skip ReplicaSet initialization as requested"
+  elif ! init_replica_set; then
+    stop_mongod
+    fail "ReplicaSet could not be initialized"
+  fi
+fi
+
+wait_for_mongod_shutdown
