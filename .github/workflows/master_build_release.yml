@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: Log in to Docker Hub
         uses: docker/login-action@master
         with:
@@ -40,50 +40,11 @@ jobs:
   test:
     name: Run Tests
     needs: build_test_container
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        mongodb-port: [ '27017', '4711' ]
-        mongodb-username: [ 'root', 'test' ]
-        mongodb-pwd: [ 'NONE', 'hello-world' ]
-        mongodb-replica-set: [ '', 'my-replication' ]
-    steps:
-      - name: Check out the repo
-        uses: actions/checkout@main
-      - name: Start MongoDB ${{ matrix.mongodb-version }}
-        uses: MongoCamp/mongodb-github-action@main
-        with:
-          mongodb-version: ${{ github.sha }}
-          mongodb-port: ${{ matrix.mongodb-port }}
-          mongodb-username: ${{ matrix.mongodb-username }}
-          mongodb-pwd: ${{ matrix.mongodb-pwd }}
-          mongodb-replica-set: ${{ matrix.mongodb-replica-set }}
-      - name: Set up JDK
-        uses: coursier/setup-action@main
-        with:
-          jvm: corretto:21
-          apps: sbt scala scalac
-      - name: Run tests
-        env:
-          MONGODB_VERSION: ${{ matrix.mongodb-version }}
-          MONGODB_PORT: ${{ matrix.mongodb-port }}
-          MONGODB_USERNAME: ${{ matrix.mongodb-username }}
-          MONGODB_PWD: ${{ matrix.mongodb-pwd }}
-          MONGODB_REPLICA_SET: ${{ matrix.mongodb-replica-set }}
-        run: cd test; sbt test;
-
-  cleanup_registry:
-    name: Cleanup Docker Registry
-    runs-on: ubuntu-latest
-    needs: test
-    steps:
-      - name: Cleanup Docker Registry
-        if: always()
-        continue-on-error: true
-        run: |
-          TOKEN=`curl -s -H "Content-Type: application/json" -X POST -H "Content-Type: application/json" -d '{"username":"${{ secrets.DOCKERHUB_USER }}", "password":"${{ secrets.DOCKERHUB_PASSWORD }}"}' "https://hub.docker.com/v2/users/login/" | jq -r .token`
-          curl "https://hub.docker.com/v2/repositories/mongocamp/mongodb/tags/${{ github.sha }}/" -X DELETE -H "Authorization: JWT ${TOKEN}"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test_image.yml
+    with:
+      image: mongocamp/mongodb:${{ github.sha }}
 
   push_to_registry:
     name: Push Docker image to Docker Hub
@@ -135,3 +96,23 @@ jobs:
           slug: mongocamp/mongodb
           readme: README.md
           description: true
+
+  cleanup_registry:
+    name: Cleanup Docker Registry
+    runs-on: ubuntu-latest
+    # last job, and always: the test image has to go after failed or cancelled runs as well
+    needs: [ build_test_container, test, push_to_registry ]
+    if: ${{ always() }}
+    steps:
+      - name: Delete test image from Docker Hub
+        env:
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USER }}
+          DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
+        run: |
+          TOKEN=$(jq -n '{username: env.DOCKERHUB_USER, password: env.DOCKERHUB_PASSWORD}' \
+            | curl -sS --fail --retry 3 -H 'Content-Type: application/json' -d @- https://hub.docker.com/v2/users/login/ | jq -r .token)
+          STATUS=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: JWT ${TOKEN}" \
+            "https://hub.docker.com/v2/repositories/mongocamp/mongodb/tags/${GITHUB_SHA}/")
+          echo "Docker Hub answered with ${STATUS}"
+          # 404: the build failed before the image was pushed
+          [[ "${STATUS}" == 2* || "${STATUS}" == 404 ]]
