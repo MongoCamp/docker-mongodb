@@ -205,6 +205,9 @@ fi
 
 if [[ ${MONGO_ROOT_PWD} != 'NONE' ]]; then
   if [[ ${MONGO_REPLICA_SET_NAME} != 'NONE' && ${MONGO_REPLICA_SET_NAME} != '' ]]; then
+    # the key of a previous start is read-only (400), so a non-root user can
+    # only replace the file, not overwrite it
+    rm -f "${MONGO_DATA_DIR}/replica.key"
     if [[ ${MONGO_REPLICA_KEY} != 'RANDOM' && ${MONGO_REPLICA_KEY} != '' ]]; then
       echo "[entrypoint.sh] use given replica key"
       echo "${MONGO_REPLICA_KEY}" > "${MONGO_DATA_DIR}/replica.key"
