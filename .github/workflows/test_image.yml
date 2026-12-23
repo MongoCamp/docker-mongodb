@@ -1,0 +1,78 @@
+name: Test image
+
+# This file is identical on all maintained branches (main, 8.3, 8.2, 8.0, 7.0, 6.0).
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      image:
+        description: 'Published image to test. The image is built from the checkout if empty.'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ${{ inputs.image || 'mongodb-under-test' }}
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v7
+
+      - name: Lint shell scripts
+        run: shellcheck entrypoint.sh test/run.sh
+
+      - name: Pull image
+        if: ${{ inputs.image }}
+        run: docker pull --quiet "$IMAGE"
+
+      - name: Build image
+        if: ${{ !inputs.image }}
+        run: docker build --tag "$IMAGE" .
+
+      - name: Behaviour tests
+        run: test/run.sh "$IMAGE"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: sbt
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Start MongoDB for the driver tests
+        run: |
+          docker run -d --name standalone -p 27017:27017 "$IMAGE"
+          docker run -d --name replica -p 4711:27017 -e MONGO_ROOT_USERNAME=test -e MONGO_ROOT_PWD=hello-world -e MONGO_REPLICA_SET_NAME=my-replication "$IMAGE"
+          for c in standalone replica; do
+            timeout 60 bash -c "until docker logs $c 2>&1 | grep -q 'MongoDb running with PID'; do sleep 1; done"
+          done
+
+      - name: Driver tests (standalone)
+        working-directory: test
+        run: sbt test
+
+      - name: Driver tests (replica set with password)
+        working-directory: test
+        env:
+          MONGODB_PORT: '4711'
+          MONGODB_USERNAME: test
+          MONGODB_PWD: hello-world
+          MONGODB_REPLICA_SET: my-replication
+        run: sbt test
+
+      - name: MongoDB diagnostics
+        if: ${{ failure() || cancelled() }}
+        run: |
+          docker ps -a
+          for c in $(docker ps -aq); do echo "=== logs of $c"; docker logs --tail 200 "$c" 2>&1; done
+          free -m
+          sudo dmesg | grep -iE 'oom|killed process' || true
