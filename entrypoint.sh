@@ -50,7 +50,9 @@ setup_mongosh_home() {
 mongod_pid() {
   # pgrep exits 1 when nothing matches, which would abort the whole script via
   # `set -e` before the caller can react. Also never return more than one pid.
-  pgrep mongod 2>/dev/null | head -n 1 || true
+  # -x is required: mongosh renames itself to "mongosh mongodb://...", which a
+  # plain `pgrep mongod` matches too - the container then exits with that client.
+  pgrep -x mongod 2>/dev/null | head -n 1 || true
 }
 
 wait_for_mongod_shutdown() {
@@ -154,7 +156,12 @@ if [[ ${MONGO_REPLICA_SET_NAME} != 'NONE' && ${MONGO_REPLICA_SET_NAME} != '' ]];
 else
   MONGODB_SHORT=$(cat mongoshort.txt)
   echo "[entrypoint.sh] Set Feature Compatibility Version to <${MONGODB_SHORT}>"
-  mongosh --quiet --norc admin --port "${MONGO_BOOTSTRAP_PORT}" --eval "db.adminCommand( { setFeatureCompatibilityVersion: '${MONGODB_SHORT}', confirm: true } );"
+  # confirm is mandatory since 7.0 and rejected as unknown field before
+  fcv_confirm=", confirm: true"
+  if [[ ${MONGODB_SHORT%%.*} -lt 7 ]]; then
+    fcv_confirm=""
+  fi
+  mongosh --quiet --norc admin --port "${MONGO_BOOTSTRAP_PORT}" --eval "db.adminCommand( { setFeatureCompatibilityVersion: '${MONGODB_SHORT}'${fcv_confirm} } );"
   mongosh --quiet --norc admin --port "${MONGO_BOOTSTRAP_PORT}" --eval "db.adminCommand( { getParameter: 1, featureCompatibilityVersion: 1 } );"
 fi
 
@@ -176,7 +183,7 @@ if [[ ${MONGO_REPLICA_SET_NAME} != 'NONE' && ${MONGO_REPLICA_SET_NAME} != '' ]];
   echo "[entrypoint.sh] use ReplicaSet definition"
   mongo_extra_args+=(--replSet "${MONGO_REPLICA_SET_NAME}")
 
-  if ${MONGO_REPLICA_SKIP_INIT}; then
+  if ${MONGO_REPLICA_SKIP_INIT:-false}; then
     echo "[entrypoint.sh] Skip ReplicaSet initialization as requested"
   else
     echo "[entrypoint.sh] Starting MongoDb for checking and initiate ReplicaSet"
